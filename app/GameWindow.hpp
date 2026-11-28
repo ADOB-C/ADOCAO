@@ -89,4 +89,10 @@ private:
     // 开发：确定性抓帧（--capture）—— 固定时刻/相机/缩放渲染一帧写 PNG 后退出。
     // 只给"像素 diff"当验收工具用，不进正常主循环。
     void captureAndExit();
+    // 把场景与相机摆到关卡时刻 `targetTime`（`--capture` 与 `--seq` 共用同一套逻辑），
+    // 返回当前砖号。调用方负责先把播放时钟 seek 到该时刻（本函数不碰时钟）。
+    int  prepareCaptureFrame(double targetTime);
+    // 视频导出（--seq <dir>）：逐帧渲染成 PNG 序列后退出，时间由帧号推进，
+    // 与播放速度无关（慢机器只是花更久，不会掉帧/变速）。
+    void captureSequenceAndExit();
 };

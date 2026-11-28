@@ -149,6 +149,11 @@ void printHelp(Mode mode, bool all) {
             "  --capture <out.png> [--capture-time SEC | --capture-tile N] [--capture-zoom Z]\n"
             "            [--capture-camera]   # 抓帧也走关卡相机（settings + MoveCamera；此时 zoom 由相机决定）\n"
             "                                           确定性抓一帧写 PNG 后退出（像素 diff 用）\n"
+            "  --seq <dir> [--seq-fps N] [--seq-start SEC] [--seq-end SEC] [--seq-png-level N]\n"
+            "                                           逐帧渲染成 frame_000001.png 序列后退出（视频导出用）。\n"
+            "                                           时间由帧号推进 → 与播放速度无关，慢机器只花更久、不丢帧；\n"
+            "                                           默认走关卡相机（settings + MoveCamera）。\n"
+            "                                           编码交给 tools/render_video.py（ffmpeg，默认 NVENC）。\n"
             "\n环境变量（测试/调参钩子，正常不用）:\n"
             "  ADOCAO_MIX_THREADS  ADOCAO_FORCE_DOM_PARSE  ADOCAO_PARSE_PIECES  ADOCAO_WINDOW_KB\n"
             "  ADOCAO_WINDOW_REQUIRE  ADOCAO_FAST_REQUIRE  ADOCAO_WHOLE_DECOMPRESS  ADOCAO_STITCH_*\n");
@@ -299,6 +304,12 @@ int main(int argc, char* argv[]) {
             else if (std::strcmp(a, "--capture-zoom") == 0 && i+1<argc) cli.captureZoom = (float)atof(argv[++i]);
             // 抓帧也走关卡相机（settings + MoveCamera 时间线）；默认关，保住既有像素基线的口径
             else if (std::strcmp(a, "--capture-camera") == 0) cli.captureCamera = true;
+            // 视频导出：逐帧渲染到目录（离线、与播放速度无关）。编码由 tools/render_video.py 调 ffmpeg 完成
+            else if (std::strcmp(a, "--seq") == 0 && i+1<argc)           cli.seqDir = argv[++i];
+            else if (std::strcmp(a, "--seq-fps") == 0 && i+1<argc)       cli.seqFps = atof(argv[++i]);
+            else if (std::strcmp(a, "--seq-start") == 0 && i+1<argc)     cli.seqStart = (float)atof(argv[++i]);
+            else if (std::strcmp(a, "--seq-end") == 0 && i+1<argc)       cli.seqEnd = (float)atof(argv[++i]);
+            else if (std::strcmp(a, "--seq-png-level") == 0 && i+1<argc) cli.seqPngLevel = atoi(argv[++i]);
             else if (std::strcmp(a, "--trail-duration") == 0 && i+1<argc) cli.trailDuration = (float)atof(argv[++i]);
             else if (std::strcmp(a, "--trail-sample-rate") == 0 && i+1<argc) { cli.trailSampleRate = (float)atof(argv[++i]); cli.trailAdaptive = false; }
             else if (std::strcmp(a, "--trail-target-fps") == 0 && i+1<argc) { cli.trailTargetFps = (float)atof(argv[++i]); cli.trailAdaptive = true; }
@@ -422,6 +433,36 @@ int main(int argc, char* argv[]) {
     // 采样率正是由测得的帧时间驱动的 → 同一帧在不同性能的构建上会画出**不同长度**的拖尾。
     // 2026-10 真踩过：一个数值逐位相同、只省内存的改动，因为快了几毫秒，让 51 个抓帧状态里 31 个变色。
     if (!cli.capturePath.empty()) cli.trailAdaptive = false;
+
+    // ── 视频导出（--seq）───────────────────────────────────────────────────
+    // 与抓帧同一条确定性要求（拖尾采样率必须钉死），另外：
+    //   * 默认走**关卡相机**（settings + MoveCamera）—— 视频才是"玩的时候看到的样子"；
+    //   * 与 --capture 互斥（一个写单帧、一个写序列，混着来只会互相踩路径）；
+    //   * fps 必须在 (0, 1000]；--seq-end 若给了就必须 > --seq-start。
+    if (!cli.seqDir.empty()) {
+        if (!cli.capturePath.empty())
+            return usageErr(mode, "--seq（视频序列）与 --capture（单帧）不能同时用");
+        if (cli.levelPath.empty())
+            return usageErr(mode, "--seq 需要 --level <谱>");
+        if (!(cli.seqFps > 0.0) || cli.seqFps > 1000.0) {
+            std::fprintf(stderr, "--seq-fps 必须在 (0, 1000] 之间（给的是 %g）\n", cli.seqFps);
+            return 2;
+        }
+        if (cli.seqEnd > 0.0f && cli.seqEnd <= cli.seqStart) {
+            std::fprintf(stderr, "--seq-end (%.3f) 必须大于 --seq-start (%.3f)\n",
+                         (double)cli.seqEnd, (double)cli.seqStart);
+            return 2;
+        }
+        cli.trailAdaptive = false;   // 帧时间反馈不许进视频帧（否则慢机器会得到不同的拖尾）
+        if (!cli.captureCamera) {
+            cli.captureCamera = true;
+            cli.captureFitAll = false;   // 全图构图与运镜冲突：视频优先运镜
+        }
+        // 这里还在 Logger::init() 之前（它在 runApplicationFromCLI 里），只能直接打 stderr
+        std::fprintf(stderr, "seq: 目录=%s fps=%.3f 起=%.3fs 止=%s png_level=%d\n",
+                     cli.seqDir.c_str(), cli.seqFps, (double)cli.seqStart,
+                     cli.seqEnd > 0.0f ? "指定" : "谱面末尾", cli.seqPngLevel);
+    }
     if (!cli.levelPath.empty()) return runApplicationFromCLI(cli, debug);
     return runApplication(debug);
 }

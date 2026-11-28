@@ -119,9 +119,24 @@ bool GameWindow::init(const LauncherConfig& cfg, LoadResult& result) {
     // **交互窗口按"点"**（用户说的 800×600 就该是屏幕上 800×600），
     // 抓帧（--capture）仍按**物理像素**（像素门槛的基线尺寸不能随显示器变）。
     // 之前两者都按物理像素：Retina 上 `--width 800` 会得到一个 400×300 的小窗口。
-    const bool captureRun = !cfg.capturePath.empty();
-    int winW = captureRun ? (int)(cfg.resolutionW / csx) : cfg.resolutionW;
-    int winH = captureRun ? (int)(cfg.resolutionH / csy) : cfg.resolutionH;
+    // `--capture`（单帧）与 `--seq`（视频序列）都是无头确定性渲染，走同一套窗口/尺寸口径
+    const bool captureRun = cfg.headlessCapture();
+    // **`--seq` 必须精确等于请求的像素尺寸**（成片分辨率不能由显示器缩放决定）。
+    // Windows 上 `glfwGetMonitorContentScale` 报的是 **DPI 缩放比**（本机 150%），
+    // 按它除会把 `--width 1280` 变成 853x480 —— 连偶数都不是，x264/x265 直接拒编
+    // （`Picture width must be an integer multiple of the chroma subsampling`）。
+    // Windows/Linux 的窗口坐标本来就是像素，1:1 才对；macOS 的 content scale 才是真像素比
+    // （Retina 2×：要点数 = 像素/2），那边保留换算。
+    // `--capture` **不动**：既有像素门槛基线是按现在的尺寸存的，改口径等于把参照弄丢。
+    const bool seqRun = !cfg.seqDir.empty();
+    int winW, winH;
+#ifdef __APPLE__
+    winW = captureRun ? (int)(cfg.resolutionW / csx) : cfg.resolutionW;
+    winH = captureRun ? (int)(cfg.resolutionH / csy) : cfg.resolutionH;
+#else
+    winW = (captureRun && !seqRun) ? (int)(cfg.resolutionW / csx) : cfg.resolutionW;
+    winH = (captureRun && !seqRun) ? (int)(cfg.resolutionH / csy) : cfg.resolutionH;
+#endif
     if (winW < 1) winW = 1;
     if (winH < 1) winH = 1;
     // **别把 video mode 再除一次 content scale**：macOS 的 `glfwGetVideoMode()` 报的就是
@@ -164,7 +179,7 @@ bool GameWindow::init(const LauncherConfig& cfg, LoadResult& result) {
     // GL 仍然需要窗口（GLFW 的隐藏窗口照样有有效 drawable），所以三个 hint 一起给：
     // 不显示、创建时不聚焦、显示时也不聚焦 —— 否则 macOS 上建窗口会激活 App，
     // 把用户正在用的窗口顶掉（这就是"抢焦点"）。
-    if (!cfg.capturePath.empty()) {
+    if (cfg.headlessCapture()) {
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
         glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
@@ -303,7 +318,8 @@ bool GameWindow::init(const LauncherConfig& cfg, LoadResult& result) {
     sceneCfg.trailTiles = cfg.trailTiles;
     sceneCfg.trailSagitta = cfg.trailSagitta;
     sceneCfg.cullBlockFloors = cfg.cullBlockFloors;
-    sceneCfg.deterministicCull = !cfg.capturePath.empty();
+    // 视频同样要确定性剔除：否则同一帧画什么会随剔除的近似程度抖动
+    sceneCfg.deterministicCull = cfg.headlessCapture();
     sceneCfg.showAllTiles = cfg.showAllTiles;
     sceneCfg.residentBytes = [] { return appmem::currentResidentBytes(); };
     if (!m_scene->init(sceneCfg, *m_level, m_timeline)) {
@@ -387,7 +403,7 @@ bool GameWindow::init(const LauncherConfig& cfg, LoadResult& result) {
     // **抢一次键盘焦点**：从终端直接跑 `build/adocao`（不是 .app 包）时，macOS 不会自动把
     // 这个进程当成前台 App，窗口出来了但键盘事件照样送到别处（空格/方向键全失效）。
     // `glfwFocusWindow` 在 macOS 上会 makeKeyAndOrderFront + activateIgnoringOtherApps。
-    if (cfg.capturePath.empty()) glfwFocusWindow(m_window);
+    if (!cfg.headlessCapture()) glfwFocusWindow(m_window);
 
     m_lastFrameTime = glfwGetTime();
     m_autoPlayTriggerTime = glfwGetTime() + (cfg.autoPlay ? 0.5 : 999999.0);
@@ -799,89 +815,7 @@ void GameWindow::captureAndExit() {
             LOG_W("capture: --capture-tile %lld 未能定点（落在 %lld）", (long long)want,
                   (long long)m_playback->currentTileIndex());
     }
-    m_scene->applyFrame(m_playback->frame(), *m_timeline);
-
-    int tileIdx = m_playback->currentTileIndex();
-    if (tileIdx < 0) tileIdx = 0;
-    // 结尾停在**真实最后一格**（tileCount 含末尾合成砖，减 2 才是最后一格）
-    if (tileIdx >= (int)m_level->tileCount() - 1) tileIdx = (int)m_level->tileCount() - 2;
-    if (m_cfg->captureCamera && m_level->tileCount() > 0) {
-        // 与播放时同一条相机路径：settings + 到目标时刻为止的全部运镜事件。
-        const auto p = m_level->tilePositionAt(tileIdx);
-        if (env::flag("ADOCAO_CAM_DEBUG")) {
-            LOG_I("capture-pos: tileIdx=%d p=(%.2f,%.2f) windowed=%d", tileIdx,
-                  (double)p[0], (double)p[1], (int)m_level->tilesWindowed());
-        }
-        const double pitch = std::max(0.1, (double)m_level->settings.pitch / 100.0);
-        // 重放历史事件时用"当时"的行星位置：否则 relativeTo=Player 的运镜会把 rig 算错，
-        // 抓帧/跳转后的画面整体偏移、旋转中心也不对（2026-10-24 MM2 实测）
-        auto planetAt = [this](double tt, double& x, double& y) {
-            // 与主循环同一个枢轴（含 MoveTrack 实时位移 + 长按滑动），别再退回静态砖位。
-            PositionSolver::pivotStarAt(*m_timeline, tt, x, y, m_scene->animation());
-        };
-        double camPx = p[0], camPy = p[1];
-        glm::dvec2 holdSlide{};
-        PositionSolver::pivotStarAt(*m_timeline, m_playback->timeInLevel(), camPx, camPy,
-                                    m_scene->animation(), &holdSlide);
-        m_cameraDirector.setHoldOffset(holdSlide.x, holdSlide.y);
-        m_cameraDirector.seek(m_playback->timeInLevel(), camPx, camPy, tileIdx, pitch, planetAt);
-        m_camCtrl.snapTo(m_cameraDirector.x(), m_cameraDirector.y());
-        if (env::flag("ADOCAO_CAM_DEBUG")) {
-            LOG_I("capture-cam: target=(%.2f,%.2f) zoom=%.2f", m_camera.targetX(), m_camera.targetY(), (double)m_camera.zoom());
-        }
-        m_camera.setRotation((float)m_cameraDirector.rotation());
-        LOG_I("capture-selfcheck: 关卡相机 t=%.4f pos=(%.4f, %.4f) rot=%.3f zoom=%.3f",
-              m_playback->timeInLevel(), m_cameraDirector.x(), m_cameraDirector.y(),
-              m_cameraDirector.rotation(), m_cameraDirector.zoom());
-    } else if (tileIdx >= 0 && tileIdx < (int)m_level->tileCount()) {
-        m_camCtrl.snapTo(m_level->tilePositionAt(tileIdx)[0], m_level->tilePositionAt(tileIdx)[1]);
-    }
-    // `--capture-camera` 下 **zoom 由关卡相机说了算**（`--capture-zoom` 被忽略）——
-    // 否则运镜的 zoom 事件会被 CLI 覆盖掉，等于没测。普通抓帧仍走 --capture-zoom。
-    if (m_cfg->captureFitAll) {
-        // 包住"变换后"的全部砖（原始位置 + 关键帧动画的位移），用于复现编辑器的全图构图。
-        //
-        // ⚠️ **不能遍历 `m_level->tiles`**：窗口化的谱（无 ScaleRadius，例如 1055 万层那张
-        // `singularity_circle_1min`）在加载收尾就把密集 `tiles` 丢了 → 循环 0 次 → 包围盒停在
-        // ±1e300 → 缩放退化成一个荒唐值，但日志里照样打 `drawn=<很少>`，**看起来像"整张一帧很快"**。
-        // 所以统一走 `tilePositionAt(i)`：稠密路径是同一个值（`tiles[i].position`），窗口化路径按块物化。
-        const int64_t nFit = m_level->tileCount();
-        double minX = 1e300, maxX = -1e300, minY = 1e300, maxY = -1e300;
-        for (int64_t i = 0; i < nFit; ++i) {
-            const auto& p = m_level->tilePositionAt(i);
-            double x = p[0], y = p[1];
-            if (const adofai::TileAnimation* anim = m_scene->animation()) {
-                adofai::TileAnimSample an{};
-                if (anim->sample(i, targetTime, an)) { x += an.posX; y += an.posY; }
-            }
-            minX = std::min(minX, x); maxX = std::max(maxX, x);
-            minY = std::min(minY, y); maxY = std::max(maxY, y);
-        }
-        if (!(std::isfinite(minX) && std::isfinite(maxX) && std::isfinite(minY) && std::isfinite(maxY)) ||
-            !(maxX > minX) || !(maxY > minY)) {
-            // 一砖都没有 / 位置非有限：**明确喊出来**，别拿一个退化缩放去冒充"全图"。
-            LOG_W("capture-fit-all: 包围盒无效（min=(%.3f,%.3f) max=(%.3f,%.3f), tiles=%lld）→ 保留 --capture-zoom",
-                  minX, minY, maxX, maxY, (long long)nFit);
-        } else {
-            const float pad = 1.5f;
-            minX -= pad; maxX += pad; minY -= pad; maxY += pad;
-            m_camCtrl.snapTo((minX + maxX) * 0.5, (minY + maxY) * 0.5);
-            int fbw = 1280, fbh = 720;
-            glfwGetFramebufferSize(m_window, &fbw, &fbh);
-            const double aspect = (fbh > 0) ? (double)fbw / (double)fbh : 16.0 / 9.0;
-            const double w = std::max(1e-6, maxX - minX), h = std::max(1e-6, maxY - minY);
-            const double needH = std::max(h, w / aspect);
-            m_camera.setZoom((float)(1200.0 / needH));   // 视野高 = 1200/zoom 砖
-            LOG_I("capture-fit-all: 跨度 %.1f x %.1f 砖 → zoom=%.4f（视野高 %.1f 砖，tiles=%lld）",
-                  maxX - minX, maxY - minY, (double)m_camera.zoom(), 1200.0 / (double)m_camera.zoom(),
-                  (long long)nFit);
-        }
-    } else if (m_cfg->captureCamera) {
-        // 与主循环同一条规则：手动缩放开着 → 相机时间线不改缩放（`--capture-zoom` 说了算）。
-        if (!m_manualZoom) m_camera.setAdoZoom((float)m_cameraDirector.zoom());
-        else               m_camera.setZoom(m_cfg->captureZoom);
-    }
-    else                      m_camera.setZoom(m_cfg->captureZoom);   // 本类口径：100 = 视野高 12 砖
+    const int tileIdx = prepareCaptureFrame((double)targetTime);
 
     int fbW = 0, fbH = 0;
     glfwGetFramebufferSize(m_window, &fbW, &fbH);
@@ -989,6 +923,206 @@ void GameWindow::captureAndExit() {
         }
         LOG_I("capture-selfcheck: 自检通过（同一帧两次渲染逐字节相同 → 这一帧是可复现的）");
     }
+}
+
+// 把场景与相机摆到**关卡时刻 `targetTime`**（applyFrame + 砖号 + 相机 / 缩放）。
+// 这段原来是 `captureAndExit()` 内联的，抽出来只为让 `--seq` 逐帧复用**同一套**逻辑：
+// 单一实现 → 视频帧与像素门槛抓的帧必须是同一口径（否则会出现"视频看着对、门槛却是另一套相机"）。
+// 调用方负责先 `startAtLevelTime(t)`（本函数不碰时钟，只把场景/相机对齐到这个时刻）。
+int GameWindow::prepareCaptureFrame(double targetTime) {
+    m_scene->applyFrame(m_playback->frame(), *m_timeline);
+
+    int tileIdx = m_playback->currentTileIndex();
+    if (tileIdx < 0) tileIdx = 0;
+    // 结尾停在**真实最后一格**（tileCount 含末尾合成砖，减 2 才是最后一格）
+    if (tileIdx >= (int)m_level->tileCount() - 1) tileIdx = (int)m_level->tileCount() - 2;
+    if (m_cfg->captureCamera && m_level->tileCount() > 0) {
+        // 与播放时同一条相机路径：settings + 到目标时刻为止的全部运镜事件。
+        const auto p = m_level->tilePositionAt(tileIdx);
+        if (env::flag("ADOCAO_CAM_DEBUG")) {
+            LOG_I("capture-pos: tileIdx=%d p=(%.2f,%.2f) windowed=%d", tileIdx,
+                  (double)p[0], (double)p[1], (int)m_level->tilesWindowed());
+        }
+        const double pitch = std::max(0.1, (double)m_level->settings.pitch / 100.0);
+        // 重放历史事件时用"当时"的行星位置：否则 relativeTo=Player 的运镜会把 rig 算错，
+        // 抓帧/跳转后的画面整体偏移、旋转中心也不对（2026-10-24 MM2 实测）
+        auto planetAt = [this](double tt, double& x, double& y) {
+            // 与主循环同一个枢轴（含 MoveTrack 实时位移 + 长按滑动），别再退回静态砖位。
+            PositionSolver::pivotStarAt(*m_timeline, tt, x, y, m_scene->animation());
+        };
+        double camPx = p[0], camPy = p[1];
+        glm::dvec2 holdSlide{};
+        PositionSolver::pivotStarAt(*m_timeline, m_playback->timeInLevel(), camPx, camPy,
+                                    m_scene->animation(), &holdSlide);
+        m_cameraDirector.setHoldOffset(holdSlide.x, holdSlide.y);
+        m_cameraDirector.seek(m_playback->timeInLevel(), camPx, camPy, tileIdx, pitch, planetAt);
+        m_camCtrl.snapTo(m_cameraDirector.x(), m_cameraDirector.y());
+        if (env::flag("ADOCAO_CAM_DEBUG")) {
+            LOG_I("capture-cam: target=(%.2f,%.2f) zoom=%.2f", m_camera.targetX(), m_camera.targetY(), (double)m_camera.zoom());
+        }
+        m_camera.setRotation((float)m_cameraDirector.rotation());
+        LOG_I("capture-selfcheck: 关卡相机 t=%.4f pos=(%.4f, %.4f) rot=%.3f zoom=%.3f",
+              m_playback->timeInLevel(), m_cameraDirector.x(), m_cameraDirector.y(),
+              m_cameraDirector.rotation(), m_cameraDirector.zoom());
+    } else if (tileIdx >= 0 && tileIdx < (int)m_level->tileCount()) {
+        m_camCtrl.snapTo(m_level->tilePositionAt(tileIdx)[0], m_level->tilePositionAt(tileIdx)[1]);
+    }
+    // `--capture-camera` 下 **zoom 由关卡相机说了算**（`--capture-zoom` 被忽略）——
+    // 否则运镜的 zoom 事件会被 CLI 覆盖掉，等于没测。普通抓帧仍走 --capture-zoom。
+    if (m_cfg->captureFitAll) {
+        // 包住"变换后"的全部砖（原始位置 + 关键帧动画的位移），用于复现编辑器的全图构图。
+        //
+        // ⚠️ **不能遍历 `m_level->tiles`**：窗口化的谱（无 ScaleRadius，例如 1055 万层那张
+        // `singularity_circle_1min`）在加载收尾就把密集 `tiles` 丢了 → 循环 0 次 → 包围盒停在
+        // ±1e300 → 缩放退化成一个荒唐值，但日志里照样打 `drawn=<很少>`，**看起来像"整张一帧很快"**。
+        // 所以统一走 `tilePositionAt(i)`：稠密路径是同一个值（`tiles[i].position`），窗口化路径按块物化。
+        const int64_t nFit = m_level->tileCount();
+        double minX = 1e300, maxX = -1e300, minY = 1e300, maxY = -1e300;
+        for (int64_t i = 0; i < nFit; ++i) {
+            const auto& p = m_level->tilePositionAt(i);
+            double x = p[0], y = p[1];
+            if (const adofai::TileAnimation* anim = m_scene->animation()) {
+                adofai::TileAnimSample an{};
+                if (anim->sample(i, targetTime, an)) { x += an.posX; y += an.posY; }
+            }
+            minX = std::min(minX, x); maxX = std::max(maxX, x);
+            minY = std::min(minY, y); maxY = std::max(maxY, y);
+        }
+        if (!(std::isfinite(minX) && std::isfinite(maxX) && std::isfinite(minY) && std::isfinite(maxY)) ||
+            !(maxX > minX) || !(maxY > minY)) {
+            // 一砖都没有 / 位置非有限：**明确喊出来**，别拿一个退化缩放去冒充"全图"。
+            LOG_W("capture-fit-all: 包围盒无效（min=(%.3f,%.3f) max=(%.3f,%.3f), tiles=%lld）→ 保留 --capture-zoom",
+                  minX, minY, maxX, maxY, (long long)nFit);
+        } else {
+            const float pad = 1.5f;
+            minX -= pad; maxX += pad; minY -= pad; maxY += pad;
+            m_camCtrl.snapTo((minX + maxX) * 0.5, (minY + maxY) * 0.5);
+            int fbw = 1280, fbh = 720;
+            glfwGetFramebufferSize(m_window, &fbw, &fbh);
+            const double aspect = (fbh > 0) ? (double)fbw / (double)fbh : 16.0 / 9.0;
+            const double w = std::max(1e-6, maxX - minX), h = std::max(1e-6, maxY - minY);
+            const double needH = std::max(h, w / aspect);
+            m_camera.setZoom((float)(1200.0 / needH));   // 视野高 = 1200/zoom 砖
+            LOG_I("capture-fit-all: 跨度 %.1f x %.1f 砖 → zoom=%.4f（视野高 %.1f 砖，tiles=%lld）",
+                  maxX - minX, maxY - minY, (double)m_camera.zoom(), 1200.0 / (double)m_camera.zoom(),
+                  (long long)nFit);
+        }
+    } else if (m_cfg->captureCamera) {
+        // 与主循环同一条规则：手动缩放开着 → 相机时间线不改缩放（`--capture-zoom` 说了算）。
+        if (!m_manualZoom) m_camera.setAdoZoom((float)m_cameraDirector.zoom());
+        else               m_camera.setZoom(m_cfg->captureZoom);
+    }
+    else                      m_camera.setZoom(m_cfg->captureZoom);   // 本类口径：100 = 视野高 12 砖
+    return tileIdx;
+}
+
+// ── 视频导出：`--seq <dir>` ────────────────────────────────────────────────
+// 走的是与 `--capture` **完全相同**的确定性帧路径（不碰 wall clock / 音频位置 /
+// 帧时间反馈），唯一区别是**时间由帧号推进**：第 i 帧 = seqStart + i / fps。
+//   * 与播放速度彻底解耦：这台机器一帧 5 ms 还是 500 ms，成片时长与内容都不变；
+//   * 慢机器只是花更久，不会掉帧、不会变速（音频由 ffmpeg 事后按同一 fps 合）；
+//   * 不读回窗口、不 swap（`--seq` 也走隐藏窗口），所以不需要显示器在场。
+// 产物：`frame_000001.png …` + `meta.txt`（宽/高/fps/帧数/时长），
+// 交给 tools/render_video.py 用 ffmpeg（默认 NVENC）编码。
+void GameWindow::captureSequenceAndExit() {
+    if (!m_scene->meshReady()) { LOG_E("seq: 网格没建好，放弃"); return; }
+    if (m_cfg->trailAdaptive) {
+        // 与抓帧同一条守卫：自适应采样率会让"同一时刻"的画面随机器快慢变化
+        LOG_E("seq-selfcheck: trailAdaptive=true —— 帧不再确定性！采样率会被帧时间驱动（应为 false）");
+    }
+
+    const double startT = (double)m_cfg->seqStart;
+    double endT = (double)m_cfg->seqEnd;
+    if (!(endT > startT)) {                        // 没给结束时刻 → 到谱面末尾
+        const double dur = (double)m_timeline->totalDuration();
+        if (dur > startT) endT = dur;
+        else if (m_timeline->tileCount() > 0) endT = m_timeline->startTimeAt(m_timeline->tileCount() - 1);
+    }
+    if (!(endT > startT)) {
+        LOG_E("seq: 结束时刻 %.3f 不晚于开始 %.3f（谱面时长 %.3f）", endT, startT,
+              (double)m_timeline->totalDuration());
+        return;
+    }
+    const double fps = std::max(1.0, std::min(1000.0, m_cfg->seqFps));
+    const int64_t frameCount = (int64_t)std::llround((endT - startT) * fps);
+    if (frameCount <= 0) { LOG_E("seq: 帧数算出 %lld，放弃", (long long)frameCount); return; }
+
+    std::error_code ec;
+    std::filesystem::create_directories(m_cfg->seqDir, ec);
+    if (ec) {
+        LOG_E("seq: 建不了目录 %s（%s）", m_cfg->seqDir.c_str(), ec.message().c_str());
+        return;
+    }
+
+    int fbW = 0, fbH = 0;
+    glfwGetFramebufferSize(m_window, &fbW, &fbH);
+    if (fbW <= 0 || fbH <= 0) { LOG_E("seq: framebuffer %dx%d 无效", fbW, fbH); return; }
+
+    // 计划书先落盘：驱动脚本（render_video.py）靠它拿总帧数/尺寸，不必解析日志。
+    const std::filesystem::path metaPath = std::filesystem::path(m_cfg->seqDir) / "meta.txt";
+    auto writeMeta = [&](const char* status) {
+        FILE* f = std::fopen(metaPath.string().c_str(), "w");
+        if (!f) return;
+        std::fprintf(f, "status=%s\nwidth=%d\nheight=%d\nfps=%.6f\nframes=%lld\n"
+                        "start=%.6f\nend=%.6f\npng_level=%d\n",
+                     status, fbW, fbH, fps, (long long)frameCount, startT, endT,
+                     m_cfg->seqPngLevel);
+        std::fclose(f);
+    };
+    writeMeta("rendering");
+
+    stbi_write_png_compression_level = std::clamp(m_cfg->seqPngLevel, 1, 9);
+    const size_t rowBytes = (size_t)fbW * 4;
+    std::vector<unsigned char> px(rowBytes * (size_t)fbH), flip(rowBytes * (size_t)fbH);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+
+    LOG_I("seq: %lld 帧 → %s（%dx%d @ %.3f fps，%.3f..%.3f s）", (long long)frameCount,
+          m_cfg->seqDir.c_str(), fbW, fbH, fps, startT, endT);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    int64_t done = 0;
+    for (int64_t i = 0; i < frameCount; ++i) {
+        const double t = startT + (double)i / fps;
+        // startAtLevelTime 在"播放中"是空操作（`if (m_isPlaying) return`），必须先 stop
+        if (i > 0) m_playback->stop();
+        m_playback->startAtLevelTime(t);
+        prepareCaptureFrame(t);
+        {
+            adofai::profile::Scoped _s("seq-frame");
+            render();
+        }
+        glFinish();   // GPU 真的画完再读，否则可能读到上一帧
+        glReadPixels(0, 0, fbW, fbH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        // OpenGL 原点左下、PNG 左上 → 翻一次（与 --capture 同一套，ffmpeg 也按这个方向吃）
+        for (int y = 0; y < fbH; y++)
+            std::memcpy(&flip[(size_t)y * rowBytes], &px[(size_t)(fbH - 1 - y) * rowBytes], rowBytes);
+
+        char name[64];
+        std::snprintf(name, sizeof name, "frame_%06lld.png", (long long)(i + 1));
+        const std::string outPath = (std::filesystem::path(m_cfg->seqDir) / name).string();
+        if (!stbi_write_png(outPath.c_str(), fbW, fbH, 4, flip.data(), (int)rowBytes)) {
+            LOG_E("seq-write: 写 %s 失败（磁盘满/无权限？）", outPath.c_str());
+            writeMeta("failed");
+            return;
+        }
+        ++done;
+        // 进度：每秒画面至少一条，别刷屏（驱动脚本按目录里的文件数算进度即可）
+        const int64_t every = std::max<int64_t>(1, (int64_t)std::llround(fps));
+        if (i % every == 0 || i + 1 == frameCount) {
+            const double el = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t0).count();
+            const double perFrame = el / (double)(i + 1);
+            LOG_I("seq: %lld/%lld 帧（%.1f%%）t=%.3fs  已用 %.1fs  预计剩余 %.1fs",
+                  (long long)(i + 1), (long long)frameCount,
+                  100.0 * (double)(i + 1) / (double)frameCount, t, el,
+                  perFrame * (double)(frameCount - i - 1));
+        }
+    }
+    writeMeta("done");
+    const double total = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count();
+    LOG_I("seq: 完成 %lld 帧，用时 %.1fs（%.2f 帧/秒 → 实时 %.2fx）", (long long)done, total,
+          done > 0 ? (double)done / total : 0.0, total > 0 ? (double)done * 1.0 / fps / total * fps : 0.0);
 }
 
 namespace {
@@ -1142,6 +1276,13 @@ void profSegmentRows(ProfFile& pf, long long run, double t) {
 
 void GameWindow::run() {
     // 开发：确定性抓帧优先于主循环（--capture）
+    if (!m_cfg->seqDir.empty()) {
+        captureSequenceAndExit();
+        m_audioEngine->shutdown();
+        m_scene.reset();
+        glfwDestroyWindow(m_window);
+        return;
+    }
     if (!m_cfg->capturePath.empty()) {
         captureAndExit();
         m_audioEngine->shutdown();
@@ -1219,7 +1360,7 @@ void GameWindow::run() {
         // 走不同入口（终端 / 向导 / 全屏过场）时"谁最后拿到焦点"存在竞态，与其逐个入口打补丁，
         // 不如在启动窗口期里重试几次 —— 只在这一小段时间内做，不会长期抢用户焦点。
 #ifdef __APPLE__
-        if (!m_cfg->capturePath.empty() ? false : true) {
+        if (!m_cfg->headlessCapture()) {
             const double t0 = glfwGetTime() - m_startTime;
             static double lastTry = -1.0;
             if (t0 < 2.0 && !glfwGetWindowAttrib(m_window, GLFW_FOCUSED) &&

@@ -231,7 +231,7 @@ static int runLevelToGame(LauncherConfig cfg) {
     } else {
         showLoadingWindow([&](LoadingProgress& progress) {
             runLevelLoading(cfg, progress, loadResult);
-        }, /*cliOnly=*/!cfg.capturePath.empty());
+        }, /*cliOnly=*/cfg.headlessCapture());   // --capture / --seq：无加载窗、不抢焦点
     }
 
     if (!loadResult.level) {

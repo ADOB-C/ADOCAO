@@ -81,6 +81,19 @@ struct LauncherConfig {
     // settings.relativeTo=Tile 会让整幅画面平移）。新加的运镜抓帧状态用这个开关 opt-in。
     bool   captureCamera = false;
 
+    // ── 视频导出：离线帧序列（`--seq <dir>`）────────────────────────────────
+    // 非空 = 按 seqFps 把 [seqStart, seqEnd] 逐帧渲染成 frame_000001.png 后退出。
+    // 走与 `--capture` 同一条确定性路径（不碰 wall clock / 音频 / 帧时间反馈），
+    // **时间由帧号推进** → 渲染速度与播放速度解耦：慢机器只是算得久，不会丢帧、不会变速。
+    std::string seqDir;
+    double seqFps   = 60.0;
+    float  seqStart = 0.0f;     // 关卡时间（秒）
+    float  seqEnd   = -1.0f;    // <= seqStart = 直到谱面末尾
+    int    seqPngLevel = 3;     // PNG 压缩级别（1 快/大，9 小/慢）
+
+    // `--capture` 与 `--seq` 都属于"无头确定性渲染"：隐藏窗口、不抢焦点、确定性剔除。
+    bool headlessCapture() const { return !capturePath.empty() || !seqDir.empty(); }
+
     // Wizard (5.0.0): result of the "Next" preload step (parse + timeline).
     // Hitsound synthesis + audio are finished after Start in runLevelLoading.
     std::shared_ptr<adofai::LevelData> preloadedLevel;

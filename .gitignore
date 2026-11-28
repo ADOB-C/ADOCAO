@@ -16,3 +16,9 @@ build-audit/
 
 # 像素门槛基线（驱动相关、不入库；见 scripts/capture-gate.sh 头注释）
 .gate/
+
+# 离线依赖源码（github 连不上时的替身；见 CMakeLists.txt 的 deps-src 段）
+deps-src/
+
+# 工作区记忆 / 代理笔记：里面会写本机绝对路径（AGENTS：入库文件里绝不出现机器绝对路径）
+.workbuddy/

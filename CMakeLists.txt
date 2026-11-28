@@ -108,6 +108,40 @@ endif()
 # ---- Dependencies via FetchContent ----
 include(FetchContent)
 
+# ---- 本地依赖源码（离线 / 受限网络的逃生通道）--------------------------------
+# 现象：`FetchContent` 的 git clone 报
+#   `fatal: unable to access 'https://github.com/glfw/glfw.git/':
+#    schannel: failed to receive handshake, SSL/TLS connection failed`
+# 这是**网络层**断了（github.com 的 TLS 握手被中间设备/线路打断，直连与走代理都可能中招），
+# 跟本仓库代码无关 —— 换成 openssl 后端的报错是 `unexpected eof while reading`，症状同源。
+#
+# 逃生方式：把各依赖的源码目录放到 `deps-src/<name>`（仓库内、已 gitignore）或
+# `$ENV{ADOCAO_DEPS_DIR}/<name>`，这里就把它挂成 `FETCHCONTENT_SOURCE_DIR_<NAME>`，
+# 下载步骤整段跳过。**两者都不存在时行为完全不变**（CI 照旧 clone），版本仍由下面
+# 各 Declare 的 GIT_TAG 决定 —— 本地目录只是"替身"，不引入第二套版本口径。
+foreach(_dep glfw glm rapidjson imgui stb miniaudio tinyfiledialogs lzma zstd zlib)
+    string(TOUPPER "${_dep}" _dep_upper)
+    set(_dep_src "")
+    if(DEFINED ENV{ADOCAO_DEPS_DIR} AND EXISTS "$ENV{ADOCAO_DEPS_DIR}/${_dep}")
+        set(_dep_src "$ENV{ADOCAO_DEPS_DIR}/${_dep}")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps-src/${_dep}")
+        set(_dep_src "${CMAKE_CURRENT_SOURCE_DIR}/deps-src/${_dep}")
+    endif()
+    if(_dep_src)
+        set(_dep_var "FETCHCONTENT_SOURCE_DIR_${_dep_upper}")
+        if(NOT "${${_dep_var}}" STREQUAL "")
+            # 调用方显式传了别的路径（-D 或已缓存的），尊重它，不覆盖
+            message(STATUS "Deps: ${_dep} <- ${${_dep_var}}（外部指定）")
+        else()
+            # 注意：第一次配置失败时 FetchContent 会留下**空值**的 cache 条目，
+            # 只写 `set(... CACHE ...)` 是改不动它的（已存在的 cache 不覆盖），必须 FORCE。
+            set(${_dep_var} "${_dep_src}" CACHE PATH
+                "本地 ${_dep} 源码目录（跳过 git clone；deps-src/ 或 ADOCAO_DEPS_DIR）" FORCE)
+            message(STATUS "Deps: ${_dep} <- ${_dep_src}（跳过下载）")
+        endif()
+    endif()
+endforeach()
+
 # rapidjson & stb are header-only with no usable CMake build (rapidjson's
 # bundled CMake adds nested projects that fail as a subdirectory). Keep
 # FetchContent_Populate for them; silence CMP0169 deprecation warning.

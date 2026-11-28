@@ -7,6 +7,9 @@ ADOCAO 视频导出 —— 交互式客户端（把 adocao 的 PNG 帧序列 + P
 --------
 * **渲染与播放速度无关**：帧由 `adocao --seq` 按帧号推进生成（第 i 帧 = start + i/fps），
   跟实时播放、显示器刷新、机器快慢都无关。慢机器只是花更久，不会掉帧、不会变速。
+* **直接走管道**：`adocao --seq -` 把 RGBA 原始帧写到 stdout，ffmpeg 从 stdin 吃。
+  不落盘、不编 PNG，省掉 PNG 编码 + 解码两道（实测 1080p 从 ~11 帧/秒 提到 ~97 帧/秒）。
+  只有 `--keep-frames` 时才退回 PNG 序列（留档 / 只换编码参数再编一次）。
 * **编码用显卡**：探测 ffmpeg 里可用的 NVENC（hevc_nvenc / h264_nvenc / av1_nvenc），
   失败自动退回 libx265 / libx264（CPU）。探测是"真编 1 帧"，不是只看 `-encoders` 列表
   ——列表里有的编码器驱动不认时会直接拒跑。
@@ -25,6 +28,7 @@ ADOCAO 视频导出 —— 交互式客户端（把 adocao 的 PNG 帧序列 + P
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -32,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -132,8 +137,27 @@ def load_chart_settings(chart: Path) -> dict:
         data = raw
     if not data:
         return {}
+    # 大谱面（几十上百 MB，例如 EX4096 那种 200 MB 的）整份 json.load 会吃几 GB 内存，
+    # 而这里只要 settings 里那几个标量 —— 头尾各扫 512 KB 用正则捞即可。
+    if len(data) > 20 * 1024 * 1024:
+        text = data[:524288].decode("utf-8", "replace") + data[-524288:].decode("utf-8", "replace")
+        out: dict = {}
+        for k, cast in (("bpm", float), ("offset", float), ("pitch", float),
+                        ("countdownTicks", int), ("startTile", int)):
+            m = re.search(rf'"{k}"\s*:\s*(-?[\d.]+)', text)
+            if m:
+                try:
+                    out[k] = cast(m.group(1))
+                except ValueError:
+                    pass
+        m = re.search(r'"song"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+        if m:
+            out["song"] = m.group(1)
+        if re.search(r'"separateCountdownTime"\s*:\s*true', text):
+            out["separateCountdownTime"] = True
+        return out
     try:
-        obj = json.loads(data.decode("utf-8", "replace"))
+        obj = json.loads(data.decode("utf-8-sig", "replace"))
     except Exception:
         return {}
     return obj.get("settings", {}) or {}
@@ -241,6 +265,121 @@ def encoder_args(ffmpeg: str, enc: str, quality: int, fps: float,
 
 # ───────────────────────────── 渲染阶段 ─────────────────────────────
 
+def _bar(done: int, total: int, t0: float) -> str:
+    """一行动态进度（\r 覆盖）。"""
+    el = time.time() - t0
+    if not total:
+        return f"\r  已渲染 {done} 帧  已用 {el:5.1f}s"
+    pct = 100.0 * done / total
+    filled = int(28 * done / total)
+    eta = (el / done * (total - done)) if done else 0.0
+    return (f"\r  [{'█' * filled}{'·' * (28 - filled)}] {pct:5.1f}%  "
+            f"{done}/{total} 帧  已用 {el:5.1f}s  剩 {eta:5.1f}s   ")
+
+
+def render_and_encode_pipe(exe: Path, chart: Path, out: Path, size: tuple[int, int],
+                           fps: float, start: float, end: float, encoder: str,
+                           quality: int, audio: Path | None, audio_start: float,
+                           ffmpeg: str, extra: list[str]) -> None:
+    """一次成型：adocao 把 RGBA 帧写 stdout，ffmpeg 从 stdin 吃并直接编码。
+
+    没有中间文件 —— 少一次 PNG 编码、少一次 PNG 解码、不占磁盘、不怕临时目录被清。
+    代价：想换编码参数只能重渲（要留档就用 --keep-frames 走 PNG 那条路）。
+    """
+    w, h = size
+    a_cmd = [str(exe), "--level", str(chart), "--seq", "-",
+             "--seq-fps", f"{fps:g}", "--seq-start", f"{start:g}",
+             "--width", str(w), "--height", str(h)]
+    if end and end > start:
+        a_cmd += ["--seq-end", f"{end:g}"]
+    a_cmd += extra
+
+    f_cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "error", "-nostats",
+             "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}",
+             "-r", f"{fps:g}", "-i", "-"]
+    if audio:
+        # 关卡时间 0 ↔ 歌曲 offset 处 → 音频从 start + offset 起切
+        f_cmd += ["-ss", f"{max(0.0, audio_start):.3f}", "-i", str(audio)]
+    f_cmd += ["-map", "0:v:0"]
+    if audio:
+        f_cmd += ["-map", "1:a:0"]
+    f_cmd += encoder_args(ffmpeg, encoder, quality, fps, size)
+    if audio:
+        # `-af apad` + `-shortest`：谱面比歌长时（尾段本来就没音轨，本谱就长 7 s）
+        # 音频补静音、长度由视频 EOF 决定；反过来歌更长时也会在视频结束时收住。
+        f_cmd += ["-af", "apad", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                  "-ac", "2", "-shortest"]
+    f_cmd += [str(out)]
+
+    print(f"\n▶ 渲染 → 管道 → {ENCODER_LABELS.get(encoder, encoder)}  cq={quality}  {w}x{h}@{fps:g}fps")
+    print(f"  adocao --seq - …  |  ffmpeg -f rawvideo -pix_fmt rgba -s {w}x{h} -r {fps:g} -i -  →  {out}\n")
+
+    a = subprocess.Popen(a_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        f = subprocess.Popen(f_cmd, stdin=a.stdout, stderr=subprocess.PIPE)
+    except Exception:
+        a.kill()
+        raise
+    a.stdout.close()          # 交给 ffmpeg 之后父进程别再持有：EOF/EPIPE 才能正常传播
+
+    err_buf: list[str] = []
+
+    def drain_ffmpeg():
+        for ln in io.TextIOWrapper(f.stderr, encoding="utf-8", errors="replace"):
+            err_buf.append(ln.rstrip())
+
+    t_err = threading.Thread(target=drain_ffmpeg, daemon=True)
+    t_err.start()
+
+    t0 = time.time()
+    total = 0
+    last_done = 0
+    aerr = io.TextIOWrapper(a.stderr, encoding="utf-8", errors="replace")
+    for line in aerr:
+        line = line.rstrip()
+        m = re.match(r"seq-raw: width=(\d+) height=(\d+) fps=([\d.]+) frames=(\d+)", line)
+        if m:
+            got = (int(m.group(1)), int(m.group(2)))
+            if got != size:
+                a.kill()
+                f.kill()
+                eprint(f"\n✗ 渲染尺寸 {got[0]}x{got[1]} 与请求的 {w}x{h} 不一致"
+                       "（Windows 上多为 DPI 缩放导致）")
+                raise SystemExit(3)
+            total = int(m.group(4))
+            continue
+        m = re.match(r"seq: (\d+)/(\d+) 帧", line)
+        if m:
+            last_done, total = int(m.group(1)), int(m.group(2))
+            sys.stdout.write(_bar(last_done, total, t0))
+            sys.stdout.flush()
+            continue
+        if line.startswith("seq-done:") or line.startswith("seq:"):
+            continue          # 这两条已经在进度条里体现，别刷屏
+
+    aerr.close()
+    sys.stdout.write(_bar(last_done or total, total or last_done, t0) + "\n")
+    sys.stdout.flush()
+
+    f.wait()
+    t_err.join(timeout=5)
+    rc_a = a.wait()
+
+    if f.returncode != 0:
+        eprint("✗ ffmpeg 失败：")
+        eprint("\n".join(err_buf[-25:]) or "（ffmpeg 没输出，可能是编码器参数不被接受）")
+        raise SystemExit(4)
+    if rc_a != 0:
+        # 4 = 管道断了（stdout 写不满），通常是 ffmpeg 先退出
+        eprint(f"✗ adocao 退出码 {rc_a}"
+               + ("（stdout 写不出去 = 下游 ffmpeg 提前退出）" if rc_a == 4 else ""))
+        eprint("\n".join(err_buf[-10:]))
+        raise SystemExit(3)
+
+    print(f"✓ 完成：{out}  ({human_bytes(out.stat().st_size)}, {last_done} 帧，"
+          f"渲染 {time.time() - t0:.1f}s)")
+
+
 def render_frames(exe: Path, chart: Path, frames_dir: Path, fps: float,
                   start: float, end: float, size: tuple[int, int],
                   png_level: int, extra: list[str]) -> dict:
@@ -337,7 +476,7 @@ def encode_video(ffmpeg: str, frames_dir: Path, out: Path, meta: dict,
     cmd += encoder_args(ffmpeg, encoder, quality, fps, size)
     if audio:
         cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                "-shortest"] + extra_audio
+                "-af", "apad", "-shortest"] + extra_audio
     cmd += ["-t", f"{duration:.6f}", str(out)]
 
     print(f"\n▶ 编码：{ENCODER_LABELS.get(encoder, encoder)}  cq={quality}  {duration:.2f}s @ {fps:g}fps")
@@ -412,7 +551,7 @@ def interactive(argv_chart: str | None) -> dict:
 
     default_out = chart.with_suffix(".mp4")
     out = Path(ask("输出文件", str(default_out))).expanduser()
-    keep = ask("保留 PNG 帧？（y/N，删除后无法只重编码）", "N").lower().startswith("y")
+    keep = ask("额外保留 PNG 帧？（y/N；N = 直接管道编码，最快）", "N").lower().startswith("y")
 
     return dict(exe=exe, chart=chart, size=size, fps=fps, start=start, end=end,
                 encoder=encoder, quality=quality, out=out, keep=keep,
@@ -433,6 +572,7 @@ def main() -> int:
     ap.add_argument("--keep-frames", action="store_true")
     ap.add_argument("--png-level", type=int, default=3, help="PNG 压缩级别 1(快)/9(小)")
     ap.add_argument("--extra", default="", help="透传给 adocao 的额外参数（引号里写）")
+    ap.add_argument("--audio", help="显式指定音频文件（默认按谱面目录里的 song 找）")
     ap.add_argument("--audio-offset", type=float, default=None,
                     help="覆盖 settings.offset（秒）；默认按谱面自动算")
     args = ap.parse_args()
@@ -457,7 +597,8 @@ def main() -> int:
             "extra": args.extra.split() if args.extra else [],
         }
         st = load_chart_settings(cfg["chart"])
-        cfg["audio"] = find_audio(cfg["chart"], st)
+        cfg["audio"] = (Path(args.audio).expanduser() if args.audio
+                        else find_audio(cfg["chart"], st))
         cfg["offset_ms"] = float(st.get("offset") or 0)
         if cfg["encoder"] == "auto":
             usable = probe_encoders(cfg["ffmpeg"])
@@ -472,25 +613,8 @@ def main() -> int:
         eprint(f"✗ 找不到 {cfg['exe']}（先编译，或设 ADOCAO_EXE）")
         return 2
 
-    frames_dir = Path(cfg.get("frames_dir") or tempfile.mkdtemp(prefix="adocao_frames_"))
-    frames_dir.mkdir(parents=True, exist_ok=True)
-
-    # 磁盘预估：1080p PNG(level 3) 约 1.5 MB/帧，按 2 MB 保守估
-    est_frames = int((cfg["end"] - cfg["start"]) * fps) if cfg["end"] > cfg["start"] else None
-    free = shutil.disk_usage(frames_dir).free
-    print(f"\n帧目录：{frames_dir}")
-    print(f"磁盘可用：{human_bytes(free)}")
-    if est_frames:
-        print(f"预计帧数：{est_frames}（约 {human_bytes(est_frames * 2 * 1024 * 1024)}）")
-        if est_frames * 2 * 1024 * 1024 > free * 0.9:
-            eprint("⚠ 空间可能不够，建议减小范围/分辨率，或先清磁盘。")
     audio = cfg.get("audio")
     print(f"音频：{audio if audio else '未找到（成片将无音轨）'}")
-
-    meta = render_frames(Path(cfg["exe"]), chart, frames_dir, fps,
-                         cfg["start"], cfg["end"], size,
-                         cfg.get("png_level", 3), cfg.get("extra", []))
-
     # 音频起点：关卡时间 0 ↔ 歌曲 offset 处
     off = cfg.get("audio_offset")
     if off is None:
@@ -499,13 +623,36 @@ def main() -> int:
 
     out = Path(cfg["out"])
     out.parent.mkdir(parents=True, exist_ok=True)
+
+    # 默认走管道（rawvideo 直通，最快）；只有"要留帧"时才落 PNG 序列
+    use_png = bool(cfg["keep"]) or bool(cfg.get("frames_dir"))
+    if not use_png:
+        render_and_encode_pipe(Path(cfg["exe"]), chart, out, size, fps,
+                               cfg["start"], cfg["end"], cfg["encoder"], cfg["quality"],
+                               audio, audio_start, cfg["ffmpeg"], cfg.get("extra", []))
+        return 0
+
+    frames_dir = Path(cfg.get("frames_dir") or tempfile.mkdtemp(prefix="adocao_frames_"))
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    # 磁盘预估：1080p PNG(level 3) 约 1.5 MB/帧，按 2 MB 保守估
+    est = int((cfg["end"] - cfg["start"]) * fps) if cfg["end"] > cfg["start"] else 0
+    free = shutil.disk_usage(frames_dir).free
+    print(f"帧目录：{frames_dir}")
+    print(f"磁盘可用：{human_bytes(free)}")
+    if est:
+        print(f"预计帧数：{est}（约 {human_bytes(est * 2 * 1024 * 1024)}）")
+        if est * 2 * 1024 * 1024 > free * 0.9:
+            eprint("⚠ 空间可能不够，建议减小范围/分辨率，或先清磁盘。")
+
+    meta = render_frames(Path(cfg["exe"]), chart, frames_dir, fps,
+                         cfg["start"], cfg["end"], size,
+                         cfg.get("png_level", 3), cfg.get("extra", []))
     t0 = time.time()
     encode_video(cfg["ffmpeg"], frames_dir, out, meta, cfg["encoder"],
                  cfg["quality"], audio, audio_start, [])
     print(f"✓ 完成：{out}  ({human_bytes(out.stat().st_size)}, 编码 {time.time() - t0:.1f}s)")
-
     if cfg["keep"]:
-        print(f"  帧保留在 {frames_dir}")
+        print(f"  帧保留在 {frames_dir}（只换编码参数时可复用）")
     else:
         shutil.rmtree(frames_dir, ignore_errors=True)
     return 0

@@ -91,7 +91,9 @@ private:
     void captureAndExit();
     // 把场景与相机摆到关卡时刻 `targetTime`（`--capture` 与 `--seq` 共用同一套逻辑），
     // 返回当前砖号。调用方负责先把播放时钟 seek 到该时刻（本函数不碰时钟）。
-    int  prepareCaptureFrame(double targetTime);
+    // `deltaSeconds > 0` = 逐帧推进（视频导出：只 update tween，不重放事件）；
+    // `0` = 绝对定位（--capture 单帧 / 序列首帧走 seek）。
+    int  prepareCaptureFrame(double targetTime, double deltaSeconds = 0.0);
     // 视频导出（--seq <dir>）：逐帧渲染成 PNG 序列后退出，时间由帧号推进，
     // 与播放速度无关（慢机器只是花更久，不会掉帧/变速）。
     void captureSequenceAndExit();

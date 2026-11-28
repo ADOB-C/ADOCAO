@@ -544,7 +544,11 @@ void trackXformAt(void* ctx, uint32_t tile, float out[8]) {
 void trackColorAt(void* ctx, uint32_t tile, uint8_t fill[3], uint8_t stroke[3], float* alpha) {
     const auto* c = static_cast<const TrackColorCtx*>(ctx);
     const TileColors col = c->level->tileColorsAt((int64_t)tile, c->time, c->amplitude, c->timeline);
-    if (env::flag("ADOCAO_COLOR_DEBUG") && tile < 4)
+    // **必须 static**：这是每砖每帧都走的回调。`env::flag()` 内部是 `getenv()`，
+    // Windows 上要线性遍历环境块（实测 ~7 µs/次）→ 14 万可见砖 = 单帧 1.0 s。
+    // 同文件 trackXformAt 早就是 static 缓存，这里漏了。
+    static const bool dbgColor = env::flag("ADOCAO_COLOR_DEBUG");
+    if (dbgColor && tile < 4)
         LOG_I("color-debug: tile=%u t=%.3f fill=%02x%02x%02x stroke=%02x%02x%02x", tile, c->time,
               col.fill[0], col.fill[1], col.fill[2], col.stroke[0], col.stroke[1], col.stroke[2]);
     fill[0] = col.fill[0]; fill[1] = col.fill[1]; fill[2] = col.fill[2];

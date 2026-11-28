@@ -154,6 +154,10 @@ void printHelp(Mode mode, bool all) {
             "                                           时间由帧号推进 → 与播放速度无关，慢机器只花更久、不丢帧；\n"
             "                                           默认走关卡相机（settings + MoveCamera）。\n"
             "                                           编码交给 tools/render_video.py（ffmpeg，默认 NVENC）。\n"
+            "  --seq -                                   同上，但把 rawvideo（RGBA8，左上原点）**直接写 stdout**，\n"
+            "                                           不落盘、不编 PNG：\n"
+            "                                           adocao --seq - … | ffmpeg -f rawvideo -pix_fmt rgba \\\n"
+            "                                             -s WxH -r FPS -i - -c:v hevc_nvenc out.mp4\n"
             "\n环境变量（测试/调参钩子，正常不用）:\n"
             "  ADOCAO_MIX_THREADS  ADOCAO_FORCE_DOM_PARSE  ADOCAO_PARSE_PIECES  ADOCAO_WINDOW_KB\n"
             "  ADOCAO_WINDOW_REQUIRE  ADOCAO_FAST_REQUIRE  ADOCAO_WHOLE_DECOMPRESS  ADOCAO_STITCH_*\n");

@@ -31,6 +31,10 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <thread>
 #include <vector>
 
@@ -929,7 +933,7 @@ void GameWindow::captureAndExit() {
 // 这段原来是 `captureAndExit()` 内联的，抽出来只为让 `--seq` 逐帧复用**同一套**逻辑：
 // 单一实现 → 视频帧与像素门槛抓的帧必须是同一口径（否则会出现"视频看着对、门槛却是另一套相机"）。
 // 调用方负责先 `startAtLevelTime(t)`（本函数不碰时钟，只把场景/相机对齐到这个时刻）。
-int GameWindow::prepareCaptureFrame(double targetTime) {
+int GameWindow::prepareCaptureFrame(double targetTime, double deltaSeconds) {
     m_scene->applyFrame(m_playback->frame(), *m_timeline);
 
     int tileIdx = m_playback->currentTileIndex();
@@ -955,7 +959,19 @@ int GameWindow::prepareCaptureFrame(double targetTime) {
         PositionSolver::pivotStarAt(*m_timeline, m_playback->timeInLevel(), camPx, camPy,
                                     m_scene->animation(), &holdSlide);
         m_cameraDirector.setHoldOffset(holdSlide.x, holdSlide.y);
-        m_cameraDirector.seek(m_playback->timeInLevel(), camPx, camPy, tileIdx, pitch, planetAt);
+        if (deltaSeconds > 0.0) {
+            // **逐帧推进**（视频导出）：与主循环同一条 update()，只推进 tween。
+            // 每帧都 seek() 会把"重放全部运镜事件"变成 O(t)/帧 → 总成本 O(t²)：
+            // 实测 200 MB 的谱面在 t=100 s 处掉到 **0.59 帧/秒**（t=1 s 处是 92 帧/秒），
+            // 整片 ETA 从几分钟涨到半小时以上。首帧仍走 seek（绝对值定位）。
+            const auto& bpms = m_timeline->tileBPMs();
+            const float bpm = (tileIdx >= 0 && (size_t)tileIdx < bpms.size())
+                                ? bpms[(size_t)tileIdx] : 100.0f;
+            m_cameraDirector.update(m_playback->timeInLevel(), deltaSeconds, bpm, pitch,
+                                    camPx, camPy, tileIdx);
+        } else {
+            m_cameraDirector.seek(m_playback->timeInLevel(), camPx, camPy, tileIdx, pitch, planetAt);
+        }
         m_camCtrl.snapTo(m_cameraDirector.x(), m_cameraDirector.y());
         if (env::flag("ADOCAO_CAM_DEBUG")) {
             LOG_I("capture-cam: target=(%.2f,%.2f) zoom=%.2f", m_camera.targetX(), m_camera.targetY(), (double)m_camera.zoom());
@@ -1025,6 +1041,13 @@ int GameWindow::prepareCaptureFrame(double targetTime) {
 // 产物：`frame_000001.png …` + `meta.txt`（宽/高/fps/帧数/时长），
 // 交给 tools/render_video.py 用 ffmpeg（默认 NVENC）编码。
 void GameWindow::captureSequenceAndExit() {
+    // 两个出口，共用同一条确定性帧路径（时间由帧号推进，与播放速度无关）：
+    //   `--seq <dir>`  逐帧写 frame_000001.png（可留档、可只重编码、便于逐帧排查）
+    //   `--seq -`      **rawvideo 直通 stdout**：RGBA8、行序已翻成左上原点，
+    //                  用法 `adocao --seq - … | ffmpeg -f rawvideo -pix_fmt rgba -s WxH -r FPS -i - …`
+    //                  不落盘、不编 PNG —— 省掉 PNG 编码 + ffmpeg 那边的 PNG 解码，
+    //                  也不再需要临时目录（代价是不能"只重编码"，画面得重渲）。
+    const bool toStdout = (m_cfg->seqDir == "-");
     if (!m_scene->meshReady()) { LOG_E("seq: 网格没建好，放弃"); return; }
     if (m_cfg->trailAdaptive) {
         // 与抓帧同一条守卫：自适应采样率会让"同一时刻"的画面随机器快慢变化
@@ -1047,20 +1070,20 @@ void GameWindow::captureSequenceAndExit() {
     const int64_t frameCount = (int64_t)std::llround((endT - startT) * fps);
     if (frameCount <= 0) { LOG_E("seq: 帧数算出 %lld，放弃", (long long)frameCount); return; }
 
-    std::error_code ec;
-    std::filesystem::create_directories(m_cfg->seqDir, ec);
-    if (ec) {
-        LOG_E("seq: 建不了目录 %s（%s）", m_cfg->seqDir.c_str(), ec.message().c_str());
-        return;
-    }
-
     int fbW = 0, fbH = 0;
     glfwGetFramebufferSize(m_window, &fbW, &fbH);
     if (fbW <= 0 || fbH <= 0) { LOG_E("seq: framebuffer %dx%d 无效", fbW, fbH); return; }
 
-    // 计划书先落盘：驱动脚本（render_video.py）靠它拿总帧数/尺寸，不必解析日志。
-    const std::filesystem::path metaPath = std::filesystem::path(m_cfg->seqDir) / "meta.txt";
+    // 降级/断管的统一出口：写不出去就别装作成功（下游 ffmpeg 挂了 / 磁盘满了）
+    auto failWrite = [&](const char* why) {
+        LOG_E("seq-write: %s", why);
+        std::fflush(stdout);
+        std::exit(4);
+    };
+
+    std::filesystem::path metaPath;
     auto writeMeta = [&](const char* status) {
+        if (toStdout || metaPath.empty()) return;
         FILE* f = std::fopen(metaPath.string().c_str(), "w");
         if (!f) return;
         std::fprintf(f, "status=%s\nwidth=%d\nheight=%d\nfps=%.6f\nframes=%lld\n"
@@ -1069,62 +1092,123 @@ void GameWindow::captureSequenceAndExit() {
                      m_cfg->seqPngLevel);
         std::fclose(f);
     };
-    writeMeta("rendering");
 
-    stbi_write_png_compression_level = std::clamp(m_cfg->seqPngLevel, 1, 9);
+    if (toStdout) {
+        // **必须切二进制**：Windows 的 stdout 默认把 \n 翻译成 \r\n，8 MB 一帧里那种字节
+        // 会被悄悄改写，ffmpeg 那边就是花屏/尺寸错位。这条不加，管道版根本没法用。
+#ifdef _WIN32
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        // 给调用方（以及人）一条机器可读的头：尺寸/帧率/总帧数。走 stderr，别污染字节流。
+        std::fprintf(stderr, "seq-raw: width=%d height=%d fps=%.6f frames=%lld start=%.6f end=%.6f\n",
+                     fbW, fbH, fps, (long long)frameCount, startT, endT);
+        std::fflush(stderr);
+    } else {
+        std::error_code ec;
+        std::filesystem::create_directories(m_cfg->seqDir, ec);
+        if (ec) {
+            LOG_E("seq: 建不了目录 %s（%s）", m_cfg->seqDir.c_str(), ec.message().c_str());
+            return;
+        }
+        // 计划书先落盘：驱动脚本（render_video.py）靠它拿总帧数/尺寸，不必解析日志。
+        metaPath = std::filesystem::path(m_cfg->seqDir) / "meta.txt";
+        writeMeta("rendering");
+        stbi_write_png_compression_level = std::clamp(m_cfg->seqPngLevel, 1, 9);
+    }
+
     const size_t rowBytes = (size_t)fbW * 4;
     std::vector<unsigned char> px(rowBytes * (size_t)fbH), flip(rowBytes * (size_t)fbH);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
 
     LOG_I("seq: %lld 帧 → %s（%dx%d @ %.3f fps，%.3f..%.3f s）", (long long)frameCount,
-          m_cfg->seqDir.c_str(), fbW, fbH, fps, startT, endT);
+          toStdout ? "stdout（rawvideo RGBA）" : m_cfg->seqDir.c_str(), fbW, fbH, fps, startT, endT);
 
     const auto t0 = std::chrono::steady_clock::now();
+    const bool seqDebug = env::flag("ADOCAO_SEQ_DEBUG");   // 逐帧耗时分解（排查瓶颈用）
     int64_t done = 0;
     for (int64_t i = 0; i < frameCount; ++i) {
         const double t = startT + (double)i / fps;
         // startAtLevelTime 在"播放中"是空操作（`if (m_isPlaying) return`），必须先 stop
+        const auto q0 = std::chrono::steady_clock::now();
         if (i > 0) m_playback->stop();
         m_playback->startAtLevelTime(t);
-        prepareCaptureFrame(t);
+        prepareCaptureFrame(t, (i == 0) ? 0.0 : 1.0 / fps);   // 首帧绝对定位，之后逐帧推进
+        const auto q1 = std::chrono::steady_clock::now();
+        adofai::profile::frameBegin();
         {
             adofai::profile::Scoped _s("seq-frame");
             render();
         }
         glFinish();   // GPU 真的画完再读，否则可能读到上一帧
+        adofai::profile::frameEnd();
+        const auto q2 = std::chrono::steady_clock::now();
         glReadPixels(0, 0, fbW, fbH, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-        // OpenGL 原点左下、PNG 左上 → 翻一次（与 --capture 同一套，ffmpeg 也按这个方向吃）
+        // OpenGL 原点左下、PNG/视频左上 → 翻一次（与 --capture 同一套）
         for (int y = 0; y < fbH; y++)
             std::memcpy(&flip[(size_t)y * rowBytes], &px[(size_t)(fbH - 1 - y) * rowBytes], rowBytes);
 
-        char name[64];
-        std::snprintf(name, sizeof name, "frame_%06lld.png", (long long)(i + 1));
-        const std::string outPath = (std::filesystem::path(m_cfg->seqDir) / name).string();
-        if (!stbi_write_png(outPath.c_str(), fbW, fbH, 4, flip.data(), (int)rowBytes)) {
-            LOG_E("seq-write: 写 %s 失败（磁盘满/无权限？）", outPath.c_str());
-            writeMeta("failed");
-            return;
+        if (seqDebug) {
+            const auto q3 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            const double framesPerSec = 1000.0 / std::max(1e-6, ms(q0, q3));
+            std::fprintf(stderr, "seq-timing: frame=%lld t=%.3f apply=%.1f render=%.1f read=%.1f "
+                                 "drawn=%d zoom=%.2f fps=%.2f\n",
+                         (long long)(i + 1), t, ms(q0, q1), ms(q1, q2), ms(q2, q3),
+                         m_scene->drawnInstances(), (double)m_camera.zoom(), framesPerSec);
+            if (adofai::profile::enabled())
+                std::fprintf(stderr, "seq-profile: %s\n", adofai::profile::reportFirst().c_str());
+            std::fflush(stderr);
+        }
+        if (toStdout) {
+            const size_t want = flip.size();
+            const size_t wrote = std::fwrite(flip.data(), 1, want, stdout);
+            if (wrote != want) failWrite("stdout 写不满（下游 ffmpeg 提前退出 / 管道断开？）");
+        } else {
+            char name[64];
+            std::snprintf(name, sizeof name, "frame_%06lld.png", (long long)(i + 1));
+            const std::string outPath = (std::filesystem::path(m_cfg->seqDir) / name).string();
+            if (!stbi_write_png(outPath.c_str(), fbW, fbH, 4, flip.data(), (int)rowBytes)) {
+                writeMeta("failed");
+                failWrite("写 PNG 失败（磁盘满 / 无权限？）");
+            }
         }
         ++done;
-        // 进度：每秒画面至少一条，别刷屏（驱动脚本按目录里的文件数算进度即可）
+        // 进度：秒级画面至少一条，别刷屏。
+        // raw 模式**必须走 stderr**：stdout 是字节流，而且驱动脚本没开 --debug 时
+        // LOG_I 只有文件 sink（控制台 sink 关着），进度就传不出去。
         const int64_t every = std::max<int64_t>(1, (int64_t)std::llround(fps));
         if (i % every == 0 || i + 1 == frameCount) {
             const double el = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
             const double perFrame = el / (double)(i + 1);
-            LOG_I("seq: %lld/%lld 帧（%.1f%%）t=%.3fs  已用 %.1fs  预计剩余 %.1fs",
-                  (long long)(i + 1), (long long)frameCount,
-                  100.0 * (double)(i + 1) / (double)frameCount, t, el,
-                  perFrame * (double)(frameCount - i - 1));
+            if (toStdout) {
+                std::fprintf(stderr, "seq: %lld/%lld 帧（%.1f%%）t=%.3fs  已用 %.1fs  预计剩余 %.1fs\n",
+                             (long long)(i + 1), (long long)frameCount,
+                             100.0 * (double)(i + 1) / (double)frameCount, t, el,
+                             perFrame * (double)(frameCount - i - 1));
+                std::fflush(stderr);
+            } else {
+                LOG_I("seq: %lld/%lld 帧（%.1f%%）t=%.3fs  已用 %.1fs  预计剩余 %.1fs",
+                      (long long)(i + 1), (long long)frameCount,
+                      100.0 * (double)(i + 1) / (double)frameCount, t, el,
+                      perFrame * (double)(frameCount - i - 1));
+            }
         }
     }
+    if (toStdout) std::fflush(stdout);
     writeMeta("done");
     const double total = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t0).count();
-    LOG_I("seq: 完成 %lld 帧，用时 %.1fs（%.2f 帧/秒 → 实时 %.2fx）", (long long)done, total,
-          done > 0 ? (double)done / total : 0.0, total > 0 ? (double)done * 1.0 / fps / total * fps : 0.0);
+    LOG_I("seq: 完成 %lld 帧，用时 %.1fs（%.2f 帧/秒）", (long long)done, total,
+          total > 0 ? (double)done / total : 0.0);
+    if (toStdout) {
+        std::fprintf(stderr, "seq-done: frames=%lld seconds=%.3f fps=%.2f\n", (long long)done, total,
+                     total > 0 ? (double)done / total : 0.0);
+        std::fflush(stderr);
+    }
 }
-
 namespace {
 // 浸泡统计（"100% 从头到尾"那类整程跑）用的分位数：样本量到 10 万级也只是一次 sort
 double pctOf(std::vector<double> v, double p) {

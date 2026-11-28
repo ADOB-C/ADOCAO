@@ -1755,7 +1755,14 @@ const LevelData::ColorEvent* LevelData::colorEventAt(int64_t floor) const {
         if (it->flags & kColorJustThisTile) single = &*it;
     }
     if (single) return single;
-    // 持久段：floor<=f 的最后一条（从 upper_bound 往前找第一条非 inactive 的持久事件）。
+    // 持久段：floor<=f 的最后一条持久事件。
+    // 建好索引时 O(1)；没建（exportOnly 等只解析不渲染的路径）才回退到往回扫。
+    if (m_prevColorPersist.size() == colorEvents.size()) {
+        const size_t i = (size_t)(ub - colorEvents.begin());
+        if (i == 0) return nullptr;
+        const std::int32_t p = m_prevColorPersist[i - 1];
+        return p >= 0 ? &colorEvents[(size_t)p] : nullptr;
+    }
     for (auto it = ub; it != colorEvents.begin();) {
         --it;
         if (it->flags & (kColorInactive | kColorEditorOnly | kColorIsRecolor)) continue;
@@ -1923,15 +1930,27 @@ TileColors LevelData::tileColorsAt(int64_t floor, double timeSec, float amplitud
     if (blk >= m_recolorBlocks.size()) return base;
     const auto& list = m_recolorBlocks[blk];
     if (list.empty()) return base;
+    // **从后往前找**，别整段正扫：只要"trigger <= t 的最后一条**覆盖本层**的"。
+    // 列表按 (trigger, order) 升序（见 buildRecolorIndex 的 sort），所以先二分切掉未来事件，
+    // 再从切点往回走 —— 通常 1~2 步就命中。
+    // 为什么必须改：覆盖大范围的变色触发器会落进**每一个** floor 块，一个块里几千条是常态；
+    // 14 万可见砖 × 几千条 = 7 亿次比较，实测 `animColor` 单帧 1213 ms（整帧 1373 ms），
+    // 1080p 视频导出掉到 0.6 帧/秒。语义与正扫**逐字等价**：正扫取"最后一条",这里也是。
+    const double lim = timeSec + 1e-9;
+    auto it = std::upper_bound(list.begin(), list.end(), lim,
+        [this](double v, uint32_t idx) {
+            return v < (double)m_recolorTriggers[idx].trigger;
+        });
     const RecolorTrigger* last = nullptr;
     const RecolorTrigger* prev = nullptr;
-    for (uint32_t idx : list) {
-        const RecolorTrigger& e = m_recolorTriggers[idx];
+    for (auto p = it; p != list.begin(); ) {
+        --p;
+        const RecolorTrigger& e = m_recolorTriggers[*p];
         if (e.lo > floor || e.hi < floor) continue;
         if (e.gap > 0 && ((floor - e.lo) % ((int64_t)e.gap + 1)) != 0) continue;
-        if (e.trigger > timeSec + 1e-9) break;   // 列表按 trigger 升序
-        prev = last;
-        last = &e;
+        if (!last) { last = &e; continue; }   // 最后一条覆盖本层的
+        prev = &e;                            // 再往前一条 = tween 的 from
+        break;
     }
     if (!last) return base;
     const TileColors target = computeTileColors(last->cfg, timeSec, (int)floor, amplitude);
@@ -3181,6 +3200,17 @@ bool LevelData::finishLoad(ProgressCb onProgress, bool exportOnly) {
                      [](const ColorEvent& a, const ColorEvent& b) {
                          return a.floor != b.floor ? a.floor < b.floor : a.order < b.order;
                      });
+    // "前一条持久色"索引（见 colorEventAt）：排完序立刻建，查询就是一次查表。
+    m_prevColorPersist.assign(colorEvents.size(), -1);
+    {
+        std::int32_t prev = -1;
+        for (size_t i = 0; i < colorEvents.size(); ++i) {
+            const uint32_t f = colorEvents[i].flags;
+            if (!(f & (kColorInactive | kColorEditorOnly | kColorIsRecolor | kColorJustThisTile)))
+                prev = (std::int32_t)i;
+            m_prevColorPersist[i] = prev;
+        }
+    }
 
     // Convert pathData → angleData if needed
     if (!pathData.empty() && angleData.empty()) {

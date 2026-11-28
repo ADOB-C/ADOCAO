@@ -346,6 +346,10 @@ struct LevelData {
     std::vector<CameraEvent> cameraEvents;   // MoveCamera（未展开 RepeatEvents）
     std::vector<RepeatEvent> repeatEvents;   // RepeatEvents（只服务运镜展开；其他事件暂不消费）
     std::vector<ColorEvent> colorEvents;     // ColorTrack / RecolorTrack（未展开；按 floor 查）
+    // 加载期建表：`m_prevColorPersist[i]` = ≤i 的**最近一条持久色事件**的下标（没有 = -1）。
+    // `colorEventAt` 的持久段查询因此是 O(1)：密集谱里 Recolor 事件成千上万，往回逐个跳过
+    // 会退化成一砖几千次比较（实测 animColor 单帧 1.2 s）。
+    std::vector<std::int32_t> m_prevColorPersist;
     std::vector<FlashEvent> flashEvents;     // Flash（buildFlashIndex 后按 trigger 排序）
     std::vector<MoveTrackEvent> moveTrackEvents;   // MoveTrack（buildMoveTrackIndex 后有效）
 
